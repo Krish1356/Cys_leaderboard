@@ -1,0 +1,136 @@
+from functools import lru_cache
+from os import environ, getenv, path
+from os.path import dirname, join
+import os
+
+from dotenv import load_dotenv
+from firebase_admin import credentials, db, initialize_app, storage
+from flask import Flask, json, redirect, render_template, send_from_directory
+from api import init_api
+
+# Initialize Flask app
+app = Flask(__name__)
+
+# Read environment variables set at ./.env
+if not load_dotenv(f"{dirname(__file__)}/.env"):
+    raise RuntimeError(
+        f"Could not load env file. Make sure it is located at {dirname(__file__)}/.env"
+    )
+
+
+def check_if_required_env_variables_are_present():
+    required_env_variables = {
+        "START_ACT",
+        "END_ACT",
+        "CURRENT_ACT_YEAR",
+        "FIREBASE_STORAGE",
+    }
+
+    if not all(env in environ for env in required_env_variables):
+        raise RuntimeError(
+            f"The following required environmental variables have not been set - {(x for x in required_env_variables if x not in environ)}"
+        )
+
+
+check_if_required_env_variables_are_present()
+
+
+# Initialize Firebase app
+creds = credentials.Certificate("firebase.json")
+initialize_app(
+    creds,
+    {
+        "databaseURL": getenv("FIREBASE_DB"),
+        "storageBucket": getenv("FIREBASE_STORAGE"),
+    },
+)
+
+
+all_leaderboards_ref = db.reference("vitcc").child("owasp")
+
+
+def fetch_data(act: int | str) -> list[dict]:
+    """Return a list of all members in the act. Sorted by points"""
+    data_of_act: dict = all_leaderboards_ref.child(f"leaderboard-act{act}").get()
+    users_of_act = list(data_of_act.values())
+    users_of_act.sort(key=lambda x: x["Rating"], reverse=True)
+    return users_of_act
+
+
+class Act:
+    def __init__(self, num: int, name: str):
+        self.num: int = num
+        self.name: str = name
+        self.data: list
+
+        # Fetch data from leaderboard
+        self.refresh_leaderboard_data()
+
+        self.cabinet = list(
+            filter(
+                lambda member: (member["Rating"] >= 5000)
+                and member["Name"].casefold() != "testing",
+                self.data,
+            )
+        )
+        self.members = list(
+            filter(
+                lambda member: (
+                    member["Rating"] < 5000 and member["Name"].casefold() != "testing"
+                ),
+                self.data,
+            )
+        )
+        self.rank_members()
+
+    def refresh_leaderboard_data(self):
+        print("fetched latest points")
+        self.data = fetch_data(self.num)
+
+    def rank_members(self):
+        for i, member in enumerate(self.members):
+            if i < 1:
+                member["Image"] = "platinum-3"
+            elif i < 3:
+                member["Image"] = "platinum-2"
+            elif i < 8:
+                member["Image"] = "gold-3"
+            elif i < 12:
+                member["Image"] = "gold-2"
+            elif i <= 25:
+                member["Image"] = "silver-3"
+            elif i <= 40:
+                member["Image"] = "silver-2"
+            else:
+                member["Image"] = "bronze-1"
+
+            if member["Rating"] == 0:
+                member["Image"] = "unranked"
+
+
+CURRENT_ACT_YEAR: int = int(getenv("CURRENT_ACT_YEAR"))
+END_ACT: int = int(getenv("END_ACT"))
+START_ACT: int = int(getenv("START_ACT"))
+
+# Initialize the API routes
+init_api(app, all_leaderboards_ref, Act, CURRENT_ACT_YEAR, END_ACT, START_ACT)
+
+# Serve React frontend in production
+@app.route('/', defaults={'path': ''})
+@app.route('/<path:path>')
+def serve_react(path):
+    if path != "" and os.path.exists(os.path.join('frontend/dist', path)):
+        return send_from_directory('frontend/dist', path)
+    else:
+        return send_from_directory('frontend/dist', 'index.html')
+
+@app.route("/leaderboard-legacy", methods=["GET"])
+def leaderboard_legacy():
+    all_acts = [
+        Act(i, f"ACT {i} - {CURRENT_ACT_YEAR - END_ACT + i}")
+        for i in range(END_ACT, START_ACT, -1)
+    ]
+    return render_template("leaderboard.html", all_acts=all_acts, enumerate=enumerate)
+
+if __name__ == "__main__":
+    app.run(port=5000, debug=True)
